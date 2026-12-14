@@ -491,11 +491,47 @@ class MainWindow(QMainWindow):
         self.log(f"Saved {f}")
 
 
+def _selftest(app, w, gerbers, out_dir):
+    """Hidden smoke test for packaged builds: gerber2stencil --selftest <gerbers> <out_dir>.
+    Loads the board, renders both sides and views, exports STLs and writes report.txt."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    lines = []
+    try:
+        w.load(gerbers)
+        lines.append(f"sources: {w.board.sources}")
+        w.pegs.setChecked(True)
+        for side in (False, True):
+            if side and not w.bottom_side.isEnabled():
+                continue
+            w.bottom_side.setChecked(side)
+            w.rebuild()
+            name = "bottom" if side else "top"
+            for view in (w.view_print, w.view_board):
+                view.setChecked(True)
+                w.show_mesh(reset_camera=True)
+                for _ in range(10):
+                    app.processEvents()
+                w.plotter.screenshot(str(out / f"{name}_{'print' if view is w.view_print else 'board'}.png"))
+            export_stl(w.result, str(out / f"{name}.stl"))
+            lines.append(f"{name}: size={w.result.size} openings={w.result.opening_count} "
+                         f"warnings={w.result.warnings}")
+        lines.append("OK")
+    except Exception:  # noqa: BLE001
+        lines.append(traceback.format_exc())
+    (out / "report.txt").write_text("\n".join(lines), encoding="utf-8")
+    return 0 if lines[-1] == "OK" else 1
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("gerber2stencil")
     w = MainWindow()
     w.show()
+    if len(sys.argv) == 4 and sys.argv[1] == "--selftest":
+        code = _selftest(app, w, sys.argv[2], sys.argv[3])
+        w.plotter.close()
+        sys.exit(code)
     if len(sys.argv) > 1:
         w.load(sys.argv[1])
     sys.exit(app.exec())

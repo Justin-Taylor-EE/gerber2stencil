@@ -17,7 +17,13 @@ alignment features built in so you don't need a jig.
 
 ![screenshot](docs/screenshot.png)
 
-## Install
+## Download (Windows)
+
+Grab `gerber2stencil-<version>-windows-x64.zip` from
+[Releases](https://github.com/Justin-Taylor-EE/gerber2stencil/releases), unzip it anywhere and run
+`gerber2stencil\gerber2stencil.exe`. No Python install needed.
+
+## Install from source
 
 Requires Python 3.10+ (tested on 3.14, Windows 11).
 
@@ -90,10 +96,22 @@ The code is in `src/gerber2stencil/`:
 - `stencil.py`: settings, the stencil builder (manifold3d) and STL export
 - `gui.py`: the PySide6 + PyVista app
 
+### Building the Windows app
+
+```powershell
+pip install -e .[dev]
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+This builds `dist\gerber2stencil\gerber2stencil.exe` with PyInstaller, smoke-tests it on
+`tests\data\sample_board` (`gerber2stencil.exe --selftest <gerbers> <out_dir>`), and zips it to
+`dist\gerber2stencil-<version>-windows-x64.zip`. The build bundles only the VTK modules the app
+uses, listed in `packaging\vtk_modules.txt`. If a new VTK feature fails to load in the exe, add its
+module there.
+
 ## Roadmap
 
 - Command-line interface for scripted and batch exports
-- Packaged Windows `.exe` (PyInstaller)
 - Embossed label (board name and thickness) on the frame
 
 ## License
