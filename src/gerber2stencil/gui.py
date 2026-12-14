@@ -1,0 +1,505 @@
+"""PySide6 desktop app: load Gerbers, tweak settings, preview the stencil in 3D, export STL."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+import traceback
+import warnings
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtGui import QAction
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
+    QRadioButton, QScrollArea, QSplitter, QToolButton, QVBoxLayout, QWidget,
+)
+
+import pyvista as pv
+from pyvistaqt import QtInteractor
+
+from . import __version__
+from .gerber_io import BoardData, load_board
+from .stencil import StencilResult, StencilSettings, auto_pick_peg_holes, build_stencil, export_stl, _prism
+
+STENCIL_COLOR = "#d9d9d9"
+BOARD_COLOR = "#1f6f3a"
+PEG_MIN_HOLE = 1.0  # only list holes at least this big as peg candidates
+
+
+def _spin(value, lo, hi, step, decimals=2, suffix=" mm", special=None):
+    w = QDoubleSpinBox()
+    w.setRange(lo, hi)
+    w.setDecimals(decimals)
+    w.setSingleStep(step)
+    w.setValue(value)
+    w.setSuffix(suffix)
+    w.setKeyboardTracking(False)
+    if special:
+        w.setSpecialValueText(special)
+    return w
+
+
+class FileRow(QWidget):
+    """Label showing the detected file for a role, plus a button to pick one by hand."""
+
+    def __init__(self, title, on_pick, on_clear):
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        self.label = QLabel("—")
+        self.label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.label.setWordWrap(True)
+        pick = QToolButton(text="…")
+        pick.setToolTip(f"Choose the {title.lower()} file by hand")
+        pick.clicked.connect(on_pick)
+        clear = QToolButton(text="✕")
+        clear.setToolTip("Go back to the auto-detected file")
+        clear.clicked.connect(on_clear)
+        lay.addWidget(self.label, 1)
+        lay.addWidget(pick)
+        lay.addWidget(clear)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"gerber2stencil {__version__}")
+        self.resize(1400, 900)
+        self.qsettings = QSettings("gerber2stencil", "gerber2stencil")
+
+        self.source_path: str | None = None
+        self.overrides: dict = {}
+        self.board: BoardData | None = None
+        self.result: StencilResult | None = None
+        self._loading_holes = False
+
+        self.rebuild_timer = QTimer(self, singleShot=True, interval=250)
+        self.rebuild_timer.timeout.connect(self.rebuild)
+
+        # ---- left: controls
+        controls = QWidget()
+        cl = QVBoxLayout(controls)
+        cl.addWidget(self._files_group())
+        cl.addWidget(self._stencil_group())
+        cl.addWidget(self._frame_group())
+        cl.addWidget(self._locator_group())
+        cl.addStretch(1)
+        self.export_btn = QPushButton("Export STL…")
+        self.export_btn.setMinimumHeight(36)
+        self.export_btn.clicked.connect(self.export)
+        self.export_btn.setEnabled(False)
+        cl.addWidget(self.export_btn)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(controls)
+        scroll.setMinimumWidth(380)
+
+        # ---- right: 3D view + messages
+        right = QWidget()
+        rl = QVBoxLayout(right)
+        bar = QHBoxLayout()
+        self.view_print = QRadioButton("Print orientation")
+        self.view_board = QRadioButton("On the board")
+        self.view_print.setChecked(True)
+        grp = QButtonGroup(self)
+        grp.addButton(self.view_print)
+        grp.addButton(self.view_board)
+        self.view_print.toggled.connect(lambda: self.show_mesh(reset_camera=True))
+        reset = QPushButton("Reset view")
+        reset.clicked.connect(self.reset_camera)
+        self.info = QLabel("")
+        bar.addWidget(self.view_print)
+        bar.addWidget(self.view_board)
+        bar.addWidget(reset)
+        bar.addStretch(1)
+        bar.addWidget(self.info)
+        rl.addLayout(bar)
+        self.plotter = QtInteractor(right)
+        self.plotter.set_background("#2b2d31", top="#4a4e57")
+        self.plotter.add_axes()
+        rl.addWidget(self.plotter.interactor, 1)
+        self.messages = QPlainTextEdit(readOnly=True)
+        self.messages.setMaximumHeight(130)
+        rl.addWidget(self.messages)
+
+        split = QSplitter()
+        split.addWidget(scroll)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        self.setCentralWidget(split)
+
+        open_act = QAction("Open folder…", self, shortcut="Ctrl+O", triggered=self.open_folder)
+        zip_act = QAction("Open .zip…", self, shortcut="Ctrl+Shift+O", triggered=self.open_zip)
+        exp_act = QAction("Export STL…", self, shortcut="Ctrl+E", triggered=self.export)
+        menu = self.menuBar().addMenu("&File")
+        for a in (open_act, zip_act, exp_act):
+            menu.addAction(a)
+
+        self._restore_settings()
+        self.log("Open a Gerber folder or .zip to begin (File ▸ Open, or the buttons on the left).")
+
+    # ------------------------------------------------------------------ UI groups
+
+    def _files_group(self):
+        g = QGroupBox("Gerber files")
+        f = QFormLayout(g)
+        row = QHBoxLayout()
+        b1 = QPushButton("Open folder…")
+        b1.clicked.connect(self.open_folder)
+        b2 = QPushButton("Open .zip…")
+        b2.clicked.connect(self.open_zip)
+        row.addWidget(b1)
+        row.addWidget(b2)
+        f.addRow(row)
+        self.file_rows = {}
+        for role, title in (("top_paste", "Top paste"), ("bottom_paste", "Bottom paste"),
+                            ("outline", "Board outline"), ("drills", "Drill files")):
+            r = FileRow(title, lambda _=False, ro=role: self.pick_override(ro),
+                        lambda _=False, ro=role: self.clear_override(ro))
+            self.file_rows[role] = r
+            f.addRow(title, r)
+        return g
+
+    def _stencil_group(self):
+        g = QGroupBox("Stencil")
+        f = QFormLayout(g)
+        self.bottom_side = QCheckBox("Bottom layer (mirrored)")
+        self.thickness = _spin(0.20, 0.05, 2.0, 0.05)
+        self.thickness.setToolTip("Sheet thickness = paste height. FDM: a multiple of your layer height (0.2 mm works well).")
+        self.tolerance = _spin(0.05, -0.5, 0.5, 0.01, 3)
+        self.tolerance.setToolTip("Grow (+) or shrink (−) every opening by this much on each side.\n"
+                                  "FDM openings print slightly small, so a small positive value helps.")
+        self.min_opening = _spin(0.40, 0.0, 3.0, 0.05)
+        self.min_opening.setToolTip("Openings narrower than this are flagged (red in the 'On the board' view).")
+        self.border = _spin(15.0, 0.0, 100.0, 1.0, 1)
+        self.border.setToolTip("How far the sheet extends past the board edge.")
+        self.corner_r = _spin(3.0, 0.0, 50.0, 0.5, 1)
+        self.board_t = _spin(1.6, 0.2, 5.0, 0.1)
+        self.board_t.setToolTip("PCB thickness. Sets the default bracket depth and peg length.")
+        f.addRow(self.bottom_side)
+        f.addRow("Thickness", self.thickness)
+        f.addRow("Opening tolerance", self.tolerance)
+        f.addRow("Min opening (warn)", self.min_opening)
+        f.addRow("Border", self.border)
+        f.addRow("Sheet corner radius", self.corner_r)
+        f.addRow("Board thickness", self.board_t)
+        return g
+
+    def _frame_group(self):
+        g = QGroupBox("Stiffening frame")
+        g.setCheckable(True)
+        g.setChecked(True)
+        g.setToolTip("A rim on the board side, outside the board edge, that keeps a thin FDM sheet flat.")
+        f = QFormLayout(g)
+        self.frame_w = _spin(6.0, 1.0, 50.0, 0.5, 1)
+        self.frame_h = _spin(1.0, 0.1, 5.0, 0.1)
+        self.frame_h.setToolTip("Kept below the board thickness so it never lifts the sheet off the board.")
+        f.addRow("Width", self.frame_w)
+        f.addRow("Height", self.frame_h)
+        self.frame_group = g
+        return g
+
+    def _locator_group(self):
+        g = QGroupBox("Alignment (no jig needed)")
+        v = QVBoxLayout(g)
+
+        self.brackets = QGroupBox("Corner brackets")
+        self.brackets.setCheckable(True)
+        self.brackets.setChecked(True)
+        f = QFormLayout(self.brackets)
+        self.bracket_corners = QComboBox()
+        self.bracket_corners.addItem("2 opposite corners", "opposite")
+        self.bracket_corners.addItem("All 4 corners", "all")
+        self.bracket_len = _spin(15.0, 3.0, 100.0, 1.0, 1)
+        self.bracket_wall = _spin(2.0, 0.4, 10.0, 0.2, 1)
+        self.bracket_clear = _spin(0.15, 0.0, 2.0, 0.05)
+        self.bracket_clear.setToolTip("Gap between the bracket and the board edge.")
+        self.bracket_depth = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness")
+        f.addRow("Corners", self.bracket_corners)
+        f.addRow("Leg length", self.bracket_len)
+        f.addRow("Wall", self.bracket_wall)
+        f.addRow("Fit clearance", self.bracket_clear)
+        f.addRow("Depth", self.bracket_depth)
+        v.addWidget(self.brackets)
+
+        self.pegs = QGroupBox("Alignment pegs (into drill holes)")
+        self.pegs.setCheckable(True)
+        self.pegs.setChecked(False)
+        f2 = QFormLayout(self.pegs)
+        self.peg_clear = _spin(0.15, 0.0, 1.0, 0.05)
+        self.peg_clear.setToolTip("The peg is this much smaller than the hole, per side.")
+        self.peg_len = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness")
+        self.hole_list = QListWidget()
+        self.hole_list.setMinimumHeight(140)
+        self.hole_list.setToolTip("Tick the holes that should get a peg. Two far-apart holes are picked automatically.")
+        self.hole_list.itemChanged.connect(self._hole_changed)
+        auto = QPushButton("Auto-pick 2 holes")
+        auto.clicked.connect(self.auto_pick_holes)
+        f2.addRow("Fit clearance", self.peg_clear)
+        f2.addRow("Peg length", self.peg_len)
+        f2.addRow(self.hole_list)
+        f2.addRow(auto)
+        v.addWidget(self.pegs)
+        return g
+
+    def _connect_all(self):
+        for w in self.findChildren(QDoubleSpinBox):
+            w.valueChanged.connect(self.schedule_rebuild)
+        self.bottom_side.toggled.connect(self.schedule_rebuild)
+        self.frame_group.toggled.connect(self.schedule_rebuild)
+        self.brackets.toggled.connect(self.schedule_rebuild)
+        self.pegs.toggled.connect(self.schedule_rebuild)
+        self.bracket_corners.currentIndexChanged.connect(self.schedule_rebuild)
+
+    # ------------------------------------------------------------------ settings
+
+    def current_settings(self) -> StencilSettings:
+        peg_holes = [self.hole_list.item(i).data(Qt.UserRole) for i in range(self.hole_list.count())
+                     if self.hole_list.item(i).checkState() == Qt.Checked]
+        return StencilSettings(
+            bottom_side=self.bottom_side.isChecked(),
+            thickness=self.thickness.value(),
+            tolerance=self.tolerance.value(),
+            min_opening=self.min_opening.value(),
+            border=self.border.value(),
+            sheet_corner_radius=self.corner_r.value(),
+            frame=self.frame_group.isChecked(),
+            frame_width=self.frame_w.value(),
+            frame_height=self.frame_h.value(),
+            board_thickness=self.board_t.value(),
+            brackets=self.brackets.isChecked(),
+            bracket_corners=self.bracket_corners.currentData(),
+            bracket_length=self.bracket_len.value(),
+            bracket_wall=self.bracket_wall.value(),
+            bracket_clearance=self.bracket_clear.value(),
+            bracket_depth=self.bracket_depth.value() or None,
+            pegs=self.pegs.isChecked(),
+            peg_holes=peg_holes,
+            peg_clearance=self.peg_clear.value(),
+            peg_length=self.peg_len.value() or None,
+        )
+
+    def _widgets_map(self):
+        return {
+            "thickness": self.thickness, "tolerance": self.tolerance, "min_opening": self.min_opening,
+            "border": self.border, "sheet_corner_radius": self.corner_r, "frame_width": self.frame_w,
+            "frame_height": self.frame_h, "board_thickness": self.board_t, "bracket_length": self.bracket_len,
+            "bracket_wall": self.bracket_wall, "bracket_clearance": self.bracket_clear,
+            "bracket_depth": self.bracket_depth, "peg_clearance": self.peg_clear, "peg_length": self.peg_len,
+        }
+
+    def _restore_settings(self):
+        try:
+            saved = json.loads(self.qsettings.value("settings", "{}"))
+        except (TypeError, ValueError):
+            saved = {}
+        for key, w in self._widgets_map().items():
+            if saved.get(key) is not None:
+                w.setValue(float(saved[key]))
+        self.frame_group.setChecked(saved.get("frame", True))
+        self.brackets.setChecked(saved.get("brackets", True))
+        self.pegs.setChecked(saved.get("pegs", False))
+        idx = self.bracket_corners.findData(saved.get("bracket_corners", "opposite"))
+        self.bracket_corners.setCurrentIndex(max(0, idx))
+        self._connect_all()
+
+    def closeEvent(self, ev):
+        d = dataclasses.asdict(self.current_settings())
+        d.pop("peg_holes", None)
+        d.pop("bottom_side", None)
+        self.qsettings.setValue("settings", json.dumps(d))
+        if self.source_path:
+            self.qsettings.setValue("last_dir", str(Path(self.source_path).parent))
+        self.plotter.close()
+        super().closeEvent(ev)
+
+    # ------------------------------------------------------------------ loading
+
+    def log(self, text):
+        self.messages.appendPlainText(text)
+
+    def _start_dir(self):
+        return self.qsettings.value("last_dir", str(Path.home()))
+
+    def open_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Gerber folder", self._start_dir())
+        if d:
+            self.load(d)
+
+    def open_zip(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Gerber .zip", self._start_dir(), "Zip archives (*.zip)")
+        if f:
+            self.load(f)
+
+    def pick_override(self, role):
+        if role == "drills":
+            files, _ = QFileDialog.getOpenFileNames(self, "Drill files", self._start_dir(),
+                                                    "Drill files (*.drl *.xln *.txt *.exc *.drd *.tap);;All files (*)")
+            if not files:
+                return
+            self.overrides[role] = files
+        else:
+            f, _ = QFileDialog.getOpenFileName(self, "Gerber file", self._start_dir(), "All files (*)")
+            if not f:
+                return
+            self.overrides[role] = f
+        self.load(self.source_path)
+
+    def clear_override(self, role):
+        if self.overrides.pop(role, None) is not None:
+            self.load(self.source_path)
+
+    def load(self, path):
+        if path is not None and path != self.source_path:
+            self.overrides = {}
+        self.source_path = path
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.board = load_board(path, self.overrides)
+        except Exception as e:  # noqa: BLE001 - show any parser error to the user
+            self.board = None
+            self.log(f"Could not load {path}: {e}")
+            traceback.print_exc()
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+
+        self.messages.clear()
+        self.log(f"Loaded {path or 'hand-picked files'}")
+        for role, row in self.file_rows.items():
+            name = self.board.sources.get(role) or "not found"
+            row.label.setText(("✎ " if role in self.overrides else "") + name)
+        for m in self.board.messages:
+            self.log("⚠ " + m)
+        if self.board.top_paste is None and self.board.bottom_paste is not None:
+            self.bottom_side.setChecked(True)
+        self.bottom_side.setEnabled(self.board.bottom_paste is not None)
+        if self.board.bottom_paste is None:
+            self.bottom_side.setChecked(False)
+        self._fill_holes()
+        self.rebuild()
+        self.reset_camera()
+
+    def _fill_holes(self):
+        self._loading_holes = True
+        self.hole_list.clear()
+        holes = self.board.holes if self.board else []
+        picked = set(auto_pick_peg_holes(holes))
+        order = sorted((i for i, h in enumerate(holes) if h.diameter >= PEG_MIN_HOLE),
+                       key=lambda i: (-holes[i].diameter, holes[i].x, holes[i].y))
+        for i in order:
+            h = holes[i]
+            item = QListWidgetItem(f"Ø {h.diameter:.2f} mm   at ({h.x:.2f}, {h.y:.2f})")
+            item.setData(Qt.UserRole, i)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if i in picked else Qt.Unchecked)
+            self.hole_list.addItem(item)
+        self._loading_holes = False
+
+    def auto_pick_holes(self):
+        self._fill_holes()
+        self.schedule_rebuild()
+
+    def _hole_changed(self, _item):
+        if not self._loading_holes:
+            self.schedule_rebuild()
+
+    # ------------------------------------------------------------------ build + view
+
+    def schedule_rebuild(self, *_):
+        if self.board is not None:
+            self.rebuild_timer.start()
+
+    def rebuild(self):
+        if self.board is None:
+            return
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                self.result = build_stencil(self.board, self.current_settings())
+        except Exception as e:  # noqa: BLE001
+            self.result = None
+            self.export_btn.setEnabled(False)
+            self.plotter.clear_actors()
+            self.log(f"✗ {e}")
+            return
+        self.export_btn.setEnabled(True)
+        sx, sy, sz = self.result.size
+        self.info.setText(f"{sx:.1f} × {sy:.1f} × {sz:.2f} mm   ·   {self.result.opening_count} openings")
+        self.messages.clear()
+        for w in self.result.warnings:
+            self.log("⚠ " + w)
+        if not self.result.warnings:
+            self.log("✓ Stencil OK. The sheet prints flat on the bed; flip it over to use it.")
+        self.show_mesh()
+
+    def show_mesh(self, reset_camera=False):
+        if self.result is None:
+            return
+        r = self.result
+        on_board = self.view_board.isChecked()
+        verts = r.use_vertices if on_board else r.vertices
+        faces = np.hstack([np.full((len(r.faces), 1), 3), r.faces]).ravel()
+        mesh = pv.PolyData(verts, faces)
+
+        cam = None if reset_camera else self.plotter.camera_position
+        self.plotter.clear_actors()
+        self.plotter.add_mesh(mesh, color=STENCIL_COLOR, smooth_shading=False, specular=0.2,
+                              opacity=0.85 if on_board else 1.0)
+
+        if on_board:
+            s = self.current_settings()
+            if r.board_outline is not None:
+                pcb = _prism(r.board_outline, -s.board_thickness, 0.0).to_mesh()
+                pv_v = np.asarray(pcb.vert_properties)[:, :3]
+                pv_f = np.hstack([np.full((len(pcb.tri_verts), 1), 3), np.asarray(pcb.tri_verts)]).ravel()
+                self.plotter.add_mesh(pv.PolyData(pv_v, pv_f), color=BOARD_COLOR)
+            for poly in r.small_openings:
+                pts = np.asarray(poly.exterior.coords)
+                pts = np.column_stack([pts[:, 0], pts[:, 1], np.full(len(pts), s.thickness + 0.01)])
+                self.plotter.add_lines(pts, color="red", width=3, connected=True)
+
+        if cam is not None and not reset_camera:
+            self.plotter.camera_position = cam
+        else:
+            self.reset_camera()
+
+    def reset_camera(self):
+        # Low three-quarter view so sub-2 mm features (brackets, pegs, frame) read clearly.
+        self.plotter.view_vector((-0.8, -0.95, 0.6), viewup=(0, 0, 1))
+        self.plotter.reset_camera()
+        self.plotter.camera.zoom(1.3)
+
+    def export(self):
+        if self.result is None:
+            return
+        side = "bottom" if self.bottom_side.isChecked() else "top"
+        stem = Path(self.source_path).stem if self.source_path else "stencil"
+        default = str(Path(self._start_dir()) / f"{stem}-{side}-stencil.stl")
+        f, _ = QFileDialog.getSaveFileName(self, "Export STL", default, "STL files (*.stl)")
+        if not f:
+            return
+        try:
+            export_stl(self.result, f)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "Export failed", str(e))
+            return
+        self.log(f"Saved {f}")
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("gerber2stencil")
+    w = MainWindow()
+    w.show()
+    if len(sys.argv) > 1:
+        w.load(sys.argv[1])
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

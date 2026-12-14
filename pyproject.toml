@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gerber2stencil"
+dynamic = ["version"]
+description = "Turn Gerber solder-paste layers into 3D-printable SMT stencils (STL) with built-in alignment."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "gerbonara>=1.4",
+    "shapely>=2.0",
+    "manifold3d>=3.0",
+    "numpy",
+    "trimesh>=4.0",
+    "PySide6>=6.6",
+    "pyvista>=0.43",
+    "pyvistaqt>=0.11",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyinstaller"]
+
+[project.gui-scripts]
+gerber2stencil = "gerber2stencil.gui:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "gerber2stencil.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+filterwarnings = ["ignore::SyntaxWarning", "ignore::UserWarning"]
