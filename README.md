@@ -45,7 +45,11 @@ or `python -m gerber2stencil [path\to\gerbers.zip]`.
 
 1. **Open folder…** or **Open .zip…** with your Gerber export.
 2. Check the detected files. Use **…** to pick a file by hand, **✕** to go back to auto-detect.
-3. Adjust the settings; the preview updates as you go.
+3. Adjust the settings in the **Stencil**, **Alignment** and **Printer** tabs; the preview updates as you go.
+   - **Simple** mode shows the settings most boards need. Thickness is set in printer layers
+     (layers × the layer height on the Printer tab).
+   - **Advanced** mode shows every dimension in exact millimetres, with finer steps.
+   - Fields ignore the mouse wheel until you click into them, so scrolling never changes a value.
 4. **Export STL…**
 
 ## How the stencil is built

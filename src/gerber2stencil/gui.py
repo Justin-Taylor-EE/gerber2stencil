@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 import traceback
 import warnings
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
-    QRadioButton, QScrollArea, QSplitter, QToolButton, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QToolButton,
+    QVBoxLayout, QWidget,
 )
 
 import pyvista as pv
@@ -30,17 +32,31 @@ BOARD_COLOR = "#1f6f3a"
 PEG_MIN_HOLE = 1.0  # only list holes at least this big as peg candidates
 
 
-def _spin(value, lo, hi, step, decimals=2, suffix=" mm", special=None):
+def _spin(value, lo, hi, step, decimals=2, suffix=" mm", special=None, fine_step=None, fine_decimals=None):
+    """Double spin box. fine_step / fine_decimals are used in Advanced mode."""
     w = QDoubleSpinBox()
     w.setRange(lo, hi)
-    w.setDecimals(decimals)
+    w.setDecimals(max(decimals, fine_decimals or 0))  # keep precision so mode switches don't round values
     w.setSingleStep(step)
     w.setValue(value)
     w.setSuffix(suffix)
     w.setKeyboardTracking(False)
+    w.setProperty("coarse", (step, decimals))
+    w.setProperty("fine", (fine_step or step, fine_decimals or decimals))
     if special:
         w.setSpecialValueText(special)
     return w
+
+
+class WheelGuard(QObject):
+    """Stop the mouse wheel from changing spin boxes / combo boxes the user hasn't clicked into,
+    so scrolling past a field never edits it by accident."""
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Wheel and isinstance(obj, (QAbstractSpinBox, QComboBox)) and not obj.hasFocus():
+            ev.ignore()
+            return True
+        return super().eventFilter(obj, ev)
 
 
 class FileRow(QWidget):
@@ -64,6 +80,20 @@ class FileRow(QWidget):
         lay.addWidget(clear)
 
 
+def _tab_page(*widgets):
+    """A tab page: widgets stacked at the top, in a scroll area only used on very small windows."""
+    inner = QWidget()
+    v = QVBoxLayout(inner)
+    for w in widgets:
+        v.addWidget(w)
+    v.addStretch(1)
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QFrame.NoFrame)
+    scroll.setWidget(inner)
+    return scroll
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -76,27 +106,29 @@ class MainWindow(QMainWindow):
         self.board: BoardData | None = None
         self.result: StencilResult | None = None
         self._loading_holes = False
+        self._advanced_rows: list[tuple[QFormLayout, QWidget]] = []  # shown only in Advanced mode
+        self._simple_rows: list[tuple[QFormLayout, QWidget]] = []    # shown only in Simple mode
 
         self.rebuild_timer = QTimer(self, singleShot=True, interval=250)
         self.rebuild_timer.timeout.connect(self.rebuild)
 
-        # ---- left: controls
+        # ---- left: files, mode switch, tabs, export
         controls = QWidget()
+        controls.setMinimumWidth(390)
+        controls.setMaximumWidth(520)
         cl = QVBoxLayout(controls)
         cl.addWidget(self._files_group())
-        cl.addWidget(self._stencil_group())
-        cl.addWidget(self._frame_group())
-        cl.addWidget(self._locator_group())
-        cl.addStretch(1)
+        cl.addLayout(self._mode_bar())
+        self.tabs = QTabWidget()
+        self.tabs.addTab(_tab_page(self._stencil_group(), self._frame_group()), "Stencil")
+        self.tabs.addTab(_tab_page(self._brackets_group(), self._pegs_group()), "Alignment")
+        self.tabs.addTab(_tab_page(self._printer_group()), "Printer")
+        cl.addWidget(self.tabs, 1)
         self.export_btn = QPushButton("Export STL…")
         self.export_btn.setMinimumHeight(36)
         self.export_btn.clicked.connect(self.export)
         self.export_btn.setEnabled(False)
         cl.addWidget(self.export_btn)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(controls)
-        scroll.setMinimumWidth(380)
 
         # ---- right: 3D view + messages
         right = QWidget()
@@ -127,7 +159,7 @@ class MainWindow(QMainWindow):
         rl.addWidget(self.messages)
 
         split = QSplitter()
-        split.addWidget(scroll)
+        split.addWidget(controls)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
         self.setCentralWidget(split)
@@ -139,10 +171,27 @@ class MainWindow(QMainWindow):
         for a in (open_act, zip_act, exp_act):
             menu.addAction(a)
 
+        # Fields only take wheel input once clicked into.
+        self._wheel_guard = WheelGuard(self)
+        for w in self.findChildren(QAbstractSpinBox) + self.findChildren(QComboBox):
+            w.setFocusPolicy(Qt.StrongFocus)
+            w.installEventFilter(self._wheel_guard)
+
         self._restore_settings()
         self.log("Open a Gerber folder or .zip to begin (File ▸ Open, or the buttons on the left).")
 
     # ------------------------------------------------------------------ UI groups
+
+    def _row(self, form, label, widget, mode=None):
+        """Add a form row; mode 'advanced' / 'simple' limits which mode shows it."""
+        if label is None:
+            form.addRow(widget)
+        else:
+            form.addRow(label, widget)
+        if mode == "advanced":
+            self._advanced_rows.append((form, widget))
+        elif mode == "simple":
+            self._simple_rows.append((form, widget))
 
     def _files_group(self):
         g = QGroupBox("Gerber files")
@@ -164,29 +213,60 @@ class MainWindow(QMainWindow):
             f.addRow(title, r)
         return g
 
+    def _mode_bar(self):
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Mode:"))
+        self.mode_simple = QPushButton("Simple")
+        self.mode_advanced = QPushButton("Advanced")
+        grp = QButtonGroup(self)
+        for b, tip in ((self.mode_simple, "The settings most boards need. Thickness is set in printer layers."),
+                       (self.mode_advanced, "Every dimension, with finer steps and exact millimetre values.")):
+            b.setCheckable(True)
+            b.setToolTip(tip)
+            grp.addButton(b)
+            row.addWidget(b)
+        grp.setExclusive(True)
+        self.mode_simple.setChecked(True)
+        self.mode_advanced.toggled.connect(self._mode_changed)
+        row.addStretch(1)
+        return row
+
     def _stencil_group(self):
         g = QGroupBox("Stencil")
         f = QFormLayout(g)
         self.bottom_side = QCheckBox("Bottom layer (mirrored)")
-        self.thickness = _spin(0.20, 0.05, 2.0, 0.05)
-        self.thickness.setToolTip("Sheet thickness = paste height. FDM: a multiple of your layer height (0.2 mm works well).")
-        self.tolerance = _spin(0.05, -0.5, 0.5, 0.01, 3)
+
+        # Simple: thickness = layers x layer height (Printer tab). Advanced: exact millimetres.
+        self.layers = QSpinBox()
+        self.layers.setRange(1, 20)
+        self.layers.setValue(1)
+        self.layers.setKeyboardTracking(False)
+        self.layers.setToolTip("Stencil thickness in printer layers. Layer height is on the Printer tab.")
+        self.layers_mm = QLabel()
+        layers_row = QWidget()
+        lr = QHBoxLayout(layers_row)
+        lr.setContentsMargins(0, 0, 0, 0)
+        lr.addWidget(self.layers, 1)
+        lr.addWidget(self.layers_mm)
+        self.thickness = _spin(0.20, 0.05, 2.0, 0.05, fine_step=0.01, fine_decimals=3)
+        self.thickness.setToolTip("Sheet thickness = paste height.")
+
+        self.tolerance = _spin(0.05, -0.5, 0.5, 0.05, fine_step=0.01, fine_decimals=3)
         self.tolerance.setToolTip("Grow (+) or shrink (−) every opening by this much on each side.\n"
                                   "FDM openings print slightly small, so a small positive value helps.")
-        self.min_opening = _spin(0.40, 0.0, 3.0, 0.05)
-        self.min_opening.setToolTip("Openings narrower than this are flagged (red in the 'On the board' view).")
-        self.border = _spin(15.0, 0.0, 100.0, 1.0, 1)
-        self.border.setToolTip("How far the sheet extends past the board edge.")
-        self.corner_r = _spin(3.0, 0.0, 50.0, 0.5, 1)
-        self.board_t = _spin(1.6, 0.2, 5.0, 0.1)
+        self.board_t = _spin(1.6, 0.2, 5.0, 0.1, fine_step=0.05)
         self.board_t.setToolTip("PCB thickness. Sets the default bracket depth and peg length.")
-        f.addRow(self.bottom_side)
-        f.addRow("Thickness", self.thickness)
-        f.addRow("Opening tolerance", self.tolerance)
-        f.addRow("Min opening (warn)", self.min_opening)
-        f.addRow("Border", self.border)
-        f.addRow("Sheet corner radius", self.corner_r)
-        f.addRow("Board thickness", self.board_t)
+        self.border = _spin(15.0, 0.0, 100.0, 1.0, 1, fine_step=0.5, fine_decimals=2)
+        self.border.setToolTip("How far the sheet extends past the board edge.")
+        self.corner_r = _spin(3.0, 0.0, 50.0, 0.5, 1, fine_step=0.1, fine_decimals=2)
+
+        self._row(f, None, self.bottom_side)
+        self._row(f, "Thickness", layers_row, "simple")
+        self._row(f, "Thickness", self.thickness, "advanced")
+        self._row(f, "Opening tolerance", self.tolerance)
+        self._row(f, "Board thickness", self.board_t)
+        self._row(f, "Border", self.border, "advanced")
+        self._row(f, "Sheet corner radius", self.corner_r, "advanced")
         return g
 
     def _frame_group(self):
@@ -195,60 +275,121 @@ class MainWindow(QMainWindow):
         g.setChecked(True)
         g.setToolTip("A rim on the board side, outside the board edge, that keeps a thin FDM sheet flat.")
         f = QFormLayout(g)
-        self.frame_w = _spin(6.0, 1.0, 50.0, 0.5, 1)
-        self.frame_h = _spin(1.0, 0.1, 5.0, 0.1)
+        self.frame_w = _spin(6.0, 1.0, 50.0, 0.5, 1, fine_step=0.1, fine_decimals=2)
+        self.frame_h = _spin(1.0, 0.1, 5.0, 0.1, fine_step=0.05)
         self.frame_h.setToolTip("Kept below the board thickness so it never lifts the sheet off the board.")
-        f.addRow("Width", self.frame_w)
-        f.addRow("Height", self.frame_h)
+        self.frame_note = QLabel("6 mm wide rim, 1 mm tall, outside the board edge.")
+        self.frame_note.setWordWrap(True)
+        self._row(f, None, self.frame_note, "simple")
+        self._row(f, "Width", self.frame_w, "advanced")
+        self._row(f, "Height", self.frame_h, "advanced")
         self.frame_group = g
         return g
 
-    def _locator_group(self):
-        g = QGroupBox("Alignment (no jig needed)")
-        v = QVBoxLayout(g)
-
+    def _brackets_group(self):
         self.brackets = QGroupBox("Corner brackets")
         self.brackets.setCheckable(True)
         self.brackets.setChecked(True)
+        self.brackets.setToolTip("L-shaped lips that hug the board corners, so the stencil drops into place.")
         f = QFormLayout(self.brackets)
         self.bracket_corners = QComboBox()
         self.bracket_corners.addItem("2 opposite corners", "opposite")
         self.bracket_corners.addItem("All 4 corners", "all")
-        self.bracket_len = _spin(15.0, 3.0, 100.0, 1.0, 1)
-        self.bracket_wall = _spin(2.0, 0.4, 10.0, 0.2, 1)
-        self.bracket_clear = _spin(0.15, 0.0, 2.0, 0.05)
+        self.bracket_len = _spin(15.0, 3.0, 100.0, 1.0, 1, fine_step=0.5, fine_decimals=2)
+        self.bracket_wall = _spin(2.0, 0.4, 10.0, 0.2, 1, fine_step=0.1, fine_decimals=2)
+        self.bracket_clear = _spin(0.15, 0.0, 2.0, 0.05, fine_step=0.01, fine_decimals=3)
         self.bracket_clear.setToolTip("Gap between the bracket and the board edge.")
-        self.bracket_depth = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness")
-        f.addRow("Corners", self.bracket_corners)
-        f.addRow("Leg length", self.bracket_len)
-        f.addRow("Wall", self.bracket_wall)
-        f.addRow("Fit clearance", self.bracket_clear)
-        f.addRow("Depth", self.bracket_depth)
-        v.addWidget(self.brackets)
+        self.bracket_depth = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness", fine_step=0.05)
+        self._row(f, "Corners", self.bracket_corners)
+        self._row(f, "Fit clearance", self.bracket_clear)
+        self._row(f, "Leg length", self.bracket_len, "advanced")
+        self._row(f, "Wall", self.bracket_wall, "advanced")
+        self._row(f, "Depth", self.bracket_depth, "advanced")
+        return self.brackets
 
+    def _pegs_group(self):
         self.pegs = QGroupBox("Alignment pegs (into drill holes)")
         self.pegs.setCheckable(True)
         self.pegs.setChecked(False)
-        f2 = QFormLayout(self.pegs)
-        self.peg_clear = _spin(0.15, 0.0, 1.0, 0.05)
+        f = QFormLayout(self.pegs)
+        self.peg_clear = _spin(0.15, 0.0, 1.0, 0.05, fine_step=0.01, fine_decimals=3)
         self.peg_clear.setToolTip("The peg is this much smaller than the hole, per side.")
-        self.peg_len = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness")
+        self.peg_len = _spin(0.0, 0.0, 10.0, 0.1, special="= board thickness", fine_step=0.05)
         self.hole_list = QListWidget()
-        self.hole_list.setMinimumHeight(140)
+        self.hole_list.setMinimumHeight(160)
         self.hole_list.setToolTip("Tick the holes that should get a peg. Two far-apart holes are picked automatically.")
         self.hole_list.itemChanged.connect(self._hole_changed)
         auto = QPushButton("Auto-pick 2 holes")
         auto.clicked.connect(self.auto_pick_holes)
-        f2.addRow("Fit clearance", self.peg_clear)
-        f2.addRow("Peg length", self.peg_len)
-        f2.addRow(self.hole_list)
-        f2.addRow(auto)
-        v.addWidget(self.pegs)
+        self._row(f, "Fit clearance", self.peg_clear)
+        self._row(f, "Peg length", self.peg_len, "advanced")
+        self._row(f, None, self.hole_list)
+        self._row(f, None, auto)
+        return self.pegs
+
+    def _printer_group(self):
+        g = QGroupBox("Printer")
+        f = QFormLayout(g)
+        self.layer_h = _spin(0.20, 0.04, 0.60, 0.04, fine_step=0.01, fine_decimals=3)
+        self.layer_h.setToolTip("Your slicer's layer height. In Simple mode, stencil thickness = layers × this.\n"
+                                "Print the first layer at this height too.")
+        self.min_opening = _spin(0.40, 0.0, 3.0, 0.05, fine_step=0.01, fine_decimals=3)
+        self.min_opening.setToolTip("Openings narrower than this are flagged (red in the 'On the board' view).\n"
+                                    "About your nozzle width for FDM.")
+        hint = QLabel("FDM: 0.2 mm layers with a 0.4 mm nozzle is a good start. "
+                      "Print a test stencil and tune the opening tolerance.")
+        hint.setWordWrap(True)
+        self._row(f, "Layer height", self.layer_h)
+        self._row(f, "Min opening (warn)", self.min_opening)
+        self._row(f, None, hint)
         return g
+
+    # ------------------------------------------------------------------ mode
+
+    @property
+    def advanced(self) -> bool:
+        return self.mode_advanced.isChecked()
+
+    def _update_layers_label(self):
+        self.layers.setSuffix(" layer" if self.layers.value() == 1 else " layers")
+        self.layers_mm.setText(f"= {self.layers.value() * self.layer_h.value():.2f} mm")
+        self.frame_note.setText(f"{self.frame_w.value():g} mm wide rim, {self.frame_h.value():g} mm tall, "
+                                "outside the board edge. Sizes are in Advanced mode.")
+
+    def _mode_changed(self, _=None, sync=True):
+        adv = self.advanced
+        if sync:
+            if adv:   # carry the layer-based thickness over as exact millimetres
+                self.thickness.setValue(self.layers.value() * self.layer_h.value())
+            else:     # round the exact thickness to the nearest whole layer
+                self.layers.setValue(max(1, round(self.thickness.value() / self.layer_h.value())))
+        for form, w in self._advanced_rows:
+            form.setRowVisible(w, adv)
+        for form, w in self._simple_rows:
+            form.setRowVisible(w, not adv)
+        for sp in self.findChildren(QDoubleSpinBox):
+            step, dec = sp.property("fine" if adv else "coarse")
+            sp.setSingleStep(step)
+            sp.setDecimals(dec) if adv else sp.setDecimals(max(dec, self._needed_decimals(sp.value())))
+        self._update_layers_label()
+        self.schedule_rebuild()
+
+    @staticmethod
+    def _needed_decimals(v):
+        """Decimals needed to show v without rounding (so Simple mode never silently changes a value)."""
+        for d in range(0, 4):
+            if abs(round(v, d) - v) < 1e-9:
+                return d
+        return 3
 
     def _connect_all(self):
         for w in self.findChildren(QDoubleSpinBox):
             w.valueChanged.connect(self.schedule_rebuild)
+        self.layers.valueChanged.connect(self._update_layers_label)
+        self.layers.valueChanged.connect(self.schedule_rebuild)
+        self.layer_h.valueChanged.connect(self._update_layers_label)
+        self.frame_w.valueChanged.connect(self._update_layers_label)
+        self.frame_h.valueChanged.connect(self._update_layers_label)
         self.bottom_side.toggled.connect(self.schedule_rebuild)
         self.frame_group.toggled.connect(self.schedule_rebuild)
         self.brackets.toggled.connect(self.schedule_rebuild)
@@ -260,9 +401,10 @@ class MainWindow(QMainWindow):
     def current_settings(self) -> StencilSettings:
         peg_holes = [self.hole_list.item(i).data(Qt.UserRole) for i in range(self.hole_list.count())
                      if self.hole_list.item(i).checkState() == Qt.Checked]
+        thickness = self.thickness.value() if self.advanced else self.layers.value() * self.layer_h.value()
         return StencilSettings(
             bottom_side=self.bottom_side.isChecked(),
-            thickness=self.thickness.value(),
+            thickness=thickness,
             tolerance=self.tolerance.value(),
             min_opening=self.min_opening.value(),
             border=self.border.value(),
@@ -290,6 +432,7 @@ class MainWindow(QMainWindow):
             "frame_height": self.frame_h, "board_thickness": self.board_t, "bracket_length": self.bracket_len,
             "bracket_wall": self.bracket_wall, "bracket_clearance": self.bracket_clear,
             "bracket_depth": self.bracket_depth, "peg_clearance": self.peg_clear, "peg_length": self.peg_len,
+            "layer_height": self.layer_h,
         }
 
     def _restore_settings(self):
@@ -300,17 +443,23 @@ class MainWindow(QMainWindow):
         for key, w in self._widgets_map().items():
             if saved.get(key) is not None:
                 w.setValue(float(saved[key]))
+        self.layers.setValue(int(saved.get("layers", 1)))
         self.frame_group.setChecked(saved.get("frame", True))
         self.brackets.setChecked(saved.get("brackets", True))
         self.pegs.setChecked(saved.get("pegs", False))
         idx = self.bracket_corners.findData(saved.get("bracket_corners", "opposite"))
         self.bracket_corners.setCurrentIndex(max(0, idx))
+        (self.mode_advanced if saved.get("mode") == "advanced" else self.mode_simple).setChecked(True)
+        self._mode_changed(sync=False)
         self._connect_all()
 
     def closeEvent(self, ev):
         d = dataclasses.asdict(self.current_settings())
         d.pop("peg_holes", None)
         d.pop("bottom_side", None)
+        d["thickness"] = self.thickness.value()
+        d.update(layers=self.layers.value(), layer_height=self.layer_h.value(),
+                 mode="advanced" if self.advanced else "simple")
         self.qsettings.setValue("settings", json.dumps(d))
         if self.source_path:
             self.qsettings.setValue("last_dir", str(Path(self.source_path).parent))
@@ -531,7 +680,7 @@ def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--selftest":
         code = _selftest(app, w, sys.argv[2], sys.argv[3])
         w.plotter.close()
-        sys.exit(code)
+        os._exit(code)  # skip closeEvent so a test run never overwrites saved settings
     if len(sys.argv) > 1:
         w.load(sys.argv[1])
     sys.exit(app.exec())
